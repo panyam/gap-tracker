@@ -48,8 +48,9 @@ type Post struct {
 
 func (Post) TableName() string { return "posts" }
 
-// Visit records the user opening a source to read it by hand (browse), so
-// the nudge can say which curated feeds have not been looked at today.
+// Visit records a source being read: by hand through browse (source "x" or
+// "reddit"), or by a sync that reached at least one feed (VisitSync). The
+// nudge uses them to say what has not been read today.
 type Visit struct {
 	ID     uint      `gorm:"primaryKey"`
 	Source string    `gorm:"column:source;not null;index"`
@@ -58,6 +59,9 @@ type Visit struct {
 }
 
 func (Visit) TableName() string { return "visits" }
+
+// VisitSync is the Visit source a sync records when at least one feed answered.
+const VisitSync = "reddit-sync"
 
 // LastVisit is when the user last browsed a source, zero if never.
 func LastVisit(db *gorm.DB, source string) (time.Time, error) {

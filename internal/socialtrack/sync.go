@@ -147,7 +147,43 @@ func (r *Resolved) SyncReddit(ctx context.Context, db *gorm.DB, client *http.Cli
 		res.New, res.Err = Upsert(db, keep, now())
 		out = append(out, res)
 	}
+	for _, res := range out {
+		if res.Err == nil {
+			db.Create(&Visit{Source: VisitSync, At: now()})
+			break
+		}
+	}
 	return out
+}
+
+// FailureSummary reports whether every source in a sync failed, with one line
+// saying so. When they all failed with the same HTTP status, the line names
+// it, since one status across every feed points at Reddit rather than at a
+// subreddit.
+func FailureSummary(results []SubredditResult) (string, bool) {
+	if len(results) == 0 {
+		return "", false
+	}
+	code := 0
+	for _, res := range results {
+		if res.Err == nil {
+			return "", false
+		}
+		var se *ErrStatus
+		switch {
+		case !errors.As(res.Err, &se):
+			code = -1
+		case code == 0:
+			code = se.Code
+		case code != se.Code:
+			code = -1
+		}
+	}
+	if code > 0 {
+		return fmt.Sprintf("every Reddit feed (%d) returned HTTP %d %s; Reddit may have stopped serving logged-out feeds, so read it by hand: socialtrack browse reddit",
+			len(results), code, http.StatusText(code)), true
+	}
+	return "every source failed", true
 }
 
 // EnrichResult is one candidate's reply check.

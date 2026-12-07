@@ -3,6 +3,7 @@ package socialtrackcli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +35,7 @@ func syncCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runSync(cmd, r, db)
+			return runSync(cmd, cmd.OutOrStdout(), r, db)
 		},
 	}
 }
@@ -45,19 +46,19 @@ func progress(cmd *cobra.Command) func(string) {
 	return func(m string) { fmt.Fprintln(cmd.ErrOrStderr(), m) }
 }
 
-func runSync(cmd *cobra.Command, r *socialtrack.Resolved, db *gorm.DB) error {
+// runSync syncs every source and writes one line per source to w. It fails
+// when every source failed, with a line saying why.
+func runSync(cmd *cobra.Command, w io.Writer, r *socialtrack.Resolved, db *gorm.DB) error {
 	results := r.SyncReddit(cmd.Context(), db, httpClient, time.Now, progress(cmd))
-	failed := 0
 	for _, res := range results {
 		if res.Err != nil {
-			failed++
-			fmt.Fprintf(cmd.OutOrStdout(), "%-24s failed: %v\n", label(res.Name), res.Err)
+			fmt.Fprintf(w, "%-24s failed: %v\n", label(res.Name), res.Err)
 			continue
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%-24s %3d read, %3d kept, %3d new\n", label(res.Name), res.Fetched, res.Kept, res.New)
+		fmt.Fprintf(w, "%-24s %3d read, %3d kept, %3d new\n", label(res.Name), res.Fetched, res.Kept, res.New)
 	}
-	if failed == len(results) && failed > 0 {
-		return fmt.Errorf("every source failed")
+	if msg, all := socialtrack.FailureSummary(results); all {
+		return errors.New(msg)
 	}
 	return nil
 }
@@ -72,27 +73,27 @@ func enrichCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runEnrich(cmd, r, db, n)
+			return runEnrich(cmd, cmd.OutOrStdout(), r, db, n)
 		},
 	}
 	c.Flags().IntVarP(&n, "count", "n", 0, "how many candidates (default: digest.enrich)")
 	return c
 }
 
-func runEnrich(cmd *cobra.Command, r *socialtrack.Resolved, db *gorm.DB, n int) error {
+func runEnrich(cmd *cobra.Command, w io.Writer, r *socialtrack.Resolved, db *gorm.DB, n int) error {
 	if n <= 0 {
 		n = r.Config.Digest.Enrich
 	}
 	results, err := r.EnrichTop(cmd.Context(), db, httpClient, n, time.Now, progress(cmd))
 	for _, res := range results {
 		if res.Err != nil {
-			fmt.Fprintf(cmd.OutOrStdout(), "  failed %s: %v\n", res.Post.ID, res.Err)
+			fmt.Fprintf(w, "  failed %s: %v\n", res.Post.ID, res.Err)
 			continue
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "  %3d replies  %s\n", res.Replies, snippet(res.Post.Title, 70))
+		fmt.Fprintf(w, "  %3d replies  %s\n", res.Replies, snippet(res.Post.Title, 70))
 	}
 	if len(results) == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "  every top candidate was checked in the last three hours")
+		fmt.Fprintln(w, "  every top candidate was checked in the last three hours")
 	}
 	return err
 }
@@ -107,20 +108,27 @@ func todayCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(cmd.ErrOrStderr(), "syncing")
-			if err := runSync(cmd, r, db); err != nil {
-				return err
-			}
-			fmt.Fprintln(cmd.ErrOrStderr(), "checking reply counts")
-			if err := runEnrich(cmd, r, db, 0); err != nil {
-				return err
+			// Progress goes to stderr, so stdout carries only the digest and
+			// `-o json` stays parseable. A failed sync still shows the threads
+			// already stored, including ones added by hand.
+			stderr := cmd.ErrOrStderr()
+			fmt.Fprintln(stderr, "syncing")
+			if err := runSync(cmd, stderr, r, db); err != nil {
+				fmt.Fprintln(stderr, "sync:", err)
+			} else {
+				fmt.Fprintln(stderr, "checking reply counts")
+				if err := runEnrich(cmd, stderr, r, db, 0); err != nil {
+					return err
+				}
 			}
 			now := time.Now()
 			ranked, err := digest(r, db, now, 0, topic)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(cmd.OutOrStdout())
+			if format != "json" {
+				fmt.Fprintln(cmd.OutOrStdout())
+			}
 			return writeDigest(cmd.OutOrStdout(), ranked, now, format)
 		},
 	}
@@ -347,6 +355,17 @@ func notifyCmd() *cobra.Command {
 					msg += " X not checked today (socialtrack browse)."
 				}
 			}
+			if len(r.Config.Subreddits()) > 0 {
+				lastSync, err := socialtrack.LastVisit(db, socialtrack.VisitSync)
+				if err != nil {
+					return err
+				}
+				lastBrowse, err := socialtrack.LastVisit(db, "reddit")
+				if err != nil {
+					return err
+				}
+				msg += redditNudge(lastSync, lastBrowse, now)
+			}
 			if dry {
 				fmt.Fprintln(cmd.OutOrStdout(), msg)
 				return nil
@@ -357,6 +376,18 @@ func notifyCmd() *cobra.Command {
 	}
 	c.Flags().BoolVar(&dry, "dry-run", false, "print the message instead of showing it")
 	return c
+}
+
+// redditNudge asks for Reddit to be read by hand when no sync has worked in
+// the last day and it has not been browsed today. It is empty otherwise.
+func redditNudge(lastSync, lastBrowse, now time.Time) string {
+	if !lastSync.IsZero() && now.Sub(lastSync) < 24*time.Hour {
+		return ""
+	}
+	if y, m, d := lastBrowse.Date(); !lastBrowse.IsZero() && y == now.Year() && m == now.Month() && d == now.Day() {
+		return ""
+	}
+	return " Reddit not read today (/social reddit)."
 }
 
 func notifyText(threads int, s socialtrack.Streak) string {
@@ -571,6 +602,7 @@ func addCmd() *cobra.Command {
 		Short: "Add a thread by hand, from Reddit, X, HN, LinkedIn, YC or anywhere",
 		Long: "Add a thread you found yourself, so it joins the digest, ls, open, mark and the streak. " +
 			"A Reddit link is read from the thread's feed for its title, author, time and reply count. " +
+			"When that feed fails, as it does for a logged-out client since November 2026, --title stores it anyway. " +
 			"Any other link needs --title, and is dated now.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -591,15 +623,21 @@ func addCmd() *cobra.Command {
 			p := socialtrack.Post{ID: l.ID, Source: l.Source, Community: l.Community, URL: l.URL, Title: title, PostedAt: now, Note: note}
 			replies, enriched := -1, time.Time{}
 			if l.Source == "reddit" {
+				// Reddit closed its feeds to logged-out clients (gap-tracker#2), so
+				// a thread found by hand is stored from --title when its feed fails.
 				th, err := r.Thread(cmd.Context(), httpClient, p, progress(cmd))
-				if err != nil {
-					return fmt.Errorf("read the thread's feed: %w", err)
+				switch {
+				case err == nil:
+					if p.Title == "" {
+						p.Title = th.Title
+					}
+					p.Author, p.Body, p.PostedAt = th.Author, th.Body, th.When
+					replies, enriched = len(th.Comments), now
+				case p.Title == "":
+					return fmt.Errorf("read the thread's feed: %w; pass --title to add it without the feed", err)
+				default:
+					fmt.Fprintf(cmd.ErrOrStderr(), "could not read the thread's feed (%v); storing it from --title\n", err)
 				}
-				if p.Title == "" {
-					p.Title = th.Title
-				}
-				p.Author, p.Body, p.PostedAt = th.Author, th.Body, th.When
-				replies, enriched = len(th.Comments), now
 			}
 			if p.Title == "" {
 				return fmt.Errorf("a %s link needs --title, since socialtrack cannot read %s threads", l.Source, l.Source)
@@ -660,17 +698,22 @@ func topicNames(cfg socialtrack.Config) string {
 
 func browseCmd() *cobra.Command {
 	var topic string
-	var replies, printOnly bool
+	var replies, printOnly, record bool
 	c := &cobra.Command{
-		Use:   "browse [x]",
-		Short: "Open a live X search over the topic's curated accounts in your browser",
-		Long: "Open the newest posts from the accounts listed under a topic's x.accounts, as a live X search " +
-			"in your default browser. socialtrack does not read X; you do, and `socialtrack add <url> --title ...` " +
-			"brings a post worth answering into the digest. The visit is recorded for the daily nudge.",
+		Use:   "browse [x|reddit]",
+		Short: "Open a topic's X search or subreddits in your browser, to read by hand",
+		Long: "x (the default) opens the newest posts from the accounts listed under a topic's x.accounts, as a live X " +
+			"search. reddit opens each of a topic's subreddits, newest first, since Reddit no longer serves feeds to " +
+			"a logged-out sync. socialtrack reads neither; you do, or a browser Claude drives does on your behalf (the /social skill), and " +
+			"`socialtrack add <url>` brings a thread worth answering into the digest. The visit is recorded for the daily nudge.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 && args[0] != "x" {
-				return fmt.Errorf("only x can be browsed; Reddit is read by sync")
+			source := "x"
+			if len(args) == 1 {
+				source = args[0]
+			}
+			if source != "x" && source != "reddit" {
+				return fmt.Errorf("browse x or browse reddit, not %q", source)
 			}
 			r, db, err := open()
 			if err != nil {
@@ -681,9 +724,17 @@ func browseCmd() *cobra.Command {
 					return fmt.Errorf("no topic %q (%s)", topic, topicNames(r.Config))
 				}
 			}
-			urls := socialtrack.XSearchURLs(r.Config.XAccounts(topic), replies)
-			if len(urls) == 0 {
-				return fmt.Errorf("no X accounts listed; add handles under a topic's x.accounts in %s", socialtrack.ConfigFile)
+			var urls []string
+			if source == "reddit" {
+				urls = socialtrack.RedditBrowseURLs(r.Config.SubredditsOf(topic))
+				if len(urls) == 0 {
+					return fmt.Errorf("no subreddits listed; add them under a topic's subreddits in %s", socialtrack.ConfigFile)
+				}
+			} else {
+				urls = socialtrack.XSearchURLs(r.Config.XAccounts(topic), replies)
+				if len(urls) == 0 {
+					return fmt.Errorf("no X accounts listed; add handles under a topic's x.accounts in %s", socialtrack.ConfigFile)
+				}
 			}
 			for _, u := range urls {
 				fmt.Fprintln(cmd.OutOrStdout(), u)
@@ -693,15 +744,16 @@ func browseCmd() *cobra.Command {
 					}
 				}
 			}
-			if printOnly {
+			if printOnly && !record {
 				return nil
 			}
-			return db.Create(&socialtrack.Visit{Source: "x", Topic: topic, At: time.Now()}).Error
+			return db.Create(&socialtrack.Visit{Source: source, Topic: topic, At: time.Now()}).Error
 		},
 	}
 	c.Flags().StringVar(&topic, "topic", "", "only this topic's accounts")
 	c.Flags().BoolVar(&replies, "replies", false, "include the accounts' replies to others")
-	c.Flags().BoolVar(&printOnly, "print", false, "print the search links instead of opening them")
+	c.Flags().BoolVar(&printOnly, "print", false, "print the links instead of opening them")
+	c.Flags().BoolVar(&record, "record", false, "with --print, still record the visit (for pages read in another browser)")
 	return c
 }
 

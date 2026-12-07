@@ -95,10 +95,17 @@ func (t Topic) WeightOf(community string) float64 {
 }
 
 // Subreddits lists every subreddit any topic reads, once each, in config order.
-func (c Config) Subreddits() []string {
+func (c Config) Subreddits() []string { return c.SubredditsOf("") }
+
+// SubredditsOf lists the named topic's subreddits, or every topic's when topic
+// is empty, once each, in config order.
+func (c Config) SubredditsOf(topic string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, t := range c.Topics {
+		if topic != "" && t.Name != topic {
+			continue
+		}
 		for _, s := range t.Subreddits {
 			if !seen[s.Name] {
 				seen[s.Name] = true
