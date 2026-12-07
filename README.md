@@ -24,6 +24,10 @@ later) and keeps a reply log and streak, so replying becomes a daily habit.
 It reads each configured subreddit's public RSS feed within Reddit's rate
 window (about one feed a minute without an API key), keeps posts matching
 `.social-tracking.yaml`'s keywords, and ranks them by match and freshness.
+Since November 2026 Reddit answers a logged-out feed request with 404, so
+`sync` says so, `browse reddit` lists each topic's subreddits to read in a
+browser, and `add <url> --title ...` stores the threads worth answering
+(#2).
 `socialtrack today | ls | open <n> | show <n> | add <url> | mark <n> replied | streak | notify`, with one topic per project under one account. Discovery is automatic for Reddit, over subreddits and hand-followed users (a topic's `users:`). For X, `browse` opens a live search over a topic's hand-curated `x.accounts` in your own browser (socialtrack never reads X). A post from X, LinkedIn, HN, YC or anywhere else joins the same digest and streak through `add <url> --title ...`. The `/social`
 skill drafts replies from the digest and never posts.
 

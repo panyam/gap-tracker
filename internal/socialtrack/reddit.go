@@ -13,19 +13,47 @@ import (
 	"time"
 )
 
-// redditFeedURL is a subreddit's newest-posts Atom feed. The feed answers a
-// client that names itself, where the .json endpoints refuse anyone without
-// an approved API key (Reddit's Responsible Builder Policy, November 2025).
-const redditFeedURL = "https://www.reddit.com/r/%s/new/.rss?limit=50"
+// RedditBase is where feeds are read from. Tests point it at an httptest server.
+//
+// The .json endpoints refuse anyone without an approved API key (Reddit's
+// Responsible Builder Policy, November 2025). Since mid-November 2026 the Atom
+// feeds answer a logged-out client with 404 too, so a sync now fails with
+// ErrStatus and the user reads Reddit by hand with `socialtrack browse reddit`
+// (gap-tracker#2).
+var RedditBase = "https://www.reddit.com"
 
-// redditUserFeedURL is the feed of posts a user submitted, newest first.
-const redditUserFeedURL = "https://www.reddit.com/user/%s/submitted/.rss?limit=25"
+// redditFeedPath is a subreddit's newest-posts Atom feed.
+const redditFeedPath = "/r/%s/new/.rss?limit=50"
+
+// redditUserFeedPath is the feed of posts a user submitted, newest first.
+const redditUserFeedPath = "/user/%s/submitted/.rss?limit=25"
+
+// ErrStatus is a feed request that came back with a status other than 200 or
+// 429. Label names what was asked for, as in ErrRateLimited.
+type ErrStatus struct {
+	Label string
+	Code  int
+}
+
+func (e *ErrStatus) Error() string {
+	return fmt.Sprintf("%s: HTTP %d %s", e.Label, e.Code, http.StatusText(e.Code))
+}
+
+// RedditBrowseURLs are the pages `browse reddit` opens: each subreddit's
+// newest posts, for the user (or a browser Claude drives, on their behalf) to read.
+func RedditBrowseURLs(subs []string) []string {
+	out := make([]string, 0, len(subs))
+	for _, s := range subs {
+		out = append(out, "https://www.reddit.com/r/"+s+"/new/")
+	}
+	return out
+}
 
 var linkSub = regexp.MustCompile(`/r/([^/]+)/comments/`)
 
 // FetchUser reads the posts a Reddit user submitted, wherever they posted them.
 func FetchUser(ctx context.Context, client *http.Client, userAgent, user string) ([]Post, time.Duration, error) {
-	body, wait, err := getFeed(ctx, client, userAgent, fmt.Sprintf(redditUserFeedURL, user), "u/"+user)
+	body, wait, err := getFeed(ctx, client, userAgent, RedditBase+fmt.Sprintf(redditUserFeedPath, user), "u/"+user)
 	if err != nil {
 		return nil, wait, err
 	}
@@ -68,7 +96,7 @@ func (e *ErrRateLimited) Error() string {
 // feeds allow about one request a minute to a client without an API key, and
 // a client that ignores the window gets 429 on every later request.
 func FetchSubreddit(ctx context.Context, client *http.Client, userAgent, sub string) ([]Post, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(redditFeedURL, sub), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, RedditBase+fmt.Sprintf(redditFeedPath, sub), nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -86,7 +114,7 @@ func FetchSubreddit(ctx context.Context, client *http.Client, userAgent, sub str
 		return nil, wait, &ErrRateLimited{Sub: "r/" + sub, Wait: wait}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, wait, fmt.Errorf("r/%s: HTTP %d", sub, resp.StatusCode)
+		return nil, wait, &ErrStatus{Label: "r/" + sub, Code: resp.StatusCode}
 	}
 	posts, err := ParseRedditFeed(resp.Body, sub)
 	return posts, wait, err
@@ -133,13 +161,25 @@ func ImageLinks(content string) []string {
 // FetchThread reads a thread's own feed: the post (a t3_ entry) and one t1_
 // entry per comment, oldest first as Reddit sends them.
 func FetchThread(ctx context.Context, client *http.Client, userAgent, postURL string) (Thread, time.Duration, error) {
-	body, wait, err := getFeed(ctx, client, userAgent, strings.TrimSuffix(postURL, "/")+"/.rss", postURL)
+	body, wait, err := getFeed(ctx, client, userAgent, threadFeedURL(postURL), postURL)
 	if err != nil {
 		return Thread{}, wait, err
 	}
 	defer body.Close()
 	th, err := ParseThread(body)
 	return th, wait, err
+}
+
+// threadFeedURL is a thread's Atom feed, read from RedditBase whatever host
+// the stored link names.
+func threadFeedURL(postURL string) string {
+	u := strings.TrimSuffix(postURL, "/") + "/.rss"
+	for _, host := range []string{"https://www.reddit.com", "https://old.reddit.com", "https://reddit.com"} {
+		if strings.HasPrefix(u, host) {
+			return RedditBase + strings.TrimPrefix(u, host)
+		}
+	}
+	return u
 }
 
 // ParseThread turns a thread's Atom feed into the post and its comments.
@@ -192,7 +232,7 @@ func getFeed(ctx context.Context, client *http.Client, userAgent, url, label str
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, wait, fmt.Errorf("%s: HTTP %d", label, resp.StatusCode)
+		return nil, wait, &ErrStatus{Label: label, Code: resp.StatusCode}
 	}
 	return resp.Body, wait, nil
 }
@@ -201,7 +241,7 @@ func getFeed(ctx context.Context, client *http.Client, userAgent, url, label str
 // feed holds the post (a t3_ entry) followed by one t1_ entry per comment, and
 // is capped by Reddit, so a large count means "many" rather than an exact total.
 func FetchReplyCount(ctx context.Context, client *http.Client, userAgent, postURL string) (int, time.Duration, error) {
-	body, wait, err := getFeed(ctx, client, userAgent, strings.TrimSuffix(postURL, "/")+"/.rss", postURL)
+	body, wait, err := getFeed(ctx, client, userAgent, threadFeedURL(postURL), postURL)
 	if err != nil {
 		return 0, wait, err
 	}

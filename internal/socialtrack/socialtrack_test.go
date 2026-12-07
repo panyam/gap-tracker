@@ -1,14 +1,19 @@
 package socialtrack
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // A synthetic feed in Reddit's Atom shape: one review request, one off-topic
@@ -372,5 +377,90 @@ func TestImageLinksFindsScreenshotsOnce(t *testing.T) {
 	want := "https://i.redd.it/abc123.png https://preview.redd.it/x.png?width=640&s=1 https://www.reddit.com/gallery/zzz9"
 	if strings.Join(got, " ") != want {
 		t.Errorf("got  %v\nwant %v", got, want)
+	}
+}
+
+// notFoundFeed is the body Reddit sends a logged-out feed request since November 2026.
+const notFoundFeed = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Not Found</title></feed>`
+
+// feedServer answers every feed path with status and body, standing in for Reddit.
+func feedServer(t *testing.T, status int, body string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml")
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	old := RedditBase
+	RedditBase = srv.URL
+	t.Cleanup(func() { RedditBase = old })
+}
+
+func syncRoot(t *testing.T) (*Resolved, *gorm.DB) {
+	t.Helper()
+	root := t.TempDir()
+	cfg := "reddit:\n  user_agent: test\ntopics:\n  - name: agni\n    subreddits:\n      - name: TestSub\n      - name: OtherSub\n    keywords: [pull-up]\n"
+	if err := os.WriteFile(filepath.Join(root, ConfigFile), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := ResolveFrom(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := r.OpenDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, db
+}
+
+func TestSyncNamesTheStatusEveryFeedFailedWith(t *testing.T) {
+	feedServer(t, http.StatusNotFound, notFoundFeed)
+	r, db := syncRoot(t)
+	results := r.SyncReddit(context.Background(), db, http.DefaultClient, time.Now, nil)
+	if len(results) != 2 {
+		t.Fatalf("%d results, want one per subreddit (2)", len(results))
+	}
+	for _, res := range results {
+		var se *ErrStatus
+		if !errors.As(res.Err, &se) || se.Code != http.StatusNotFound {
+			t.Errorf("%s: err %v, want an ErrStatus with code 404", res.Name, res.Err)
+		}
+	}
+	msg, all := FailureSummary(results)
+	if !all || !strings.Contains(msg, "HTTP 404") || !strings.Contains(msg, "browse reddit") {
+		t.Errorf("summary %q (all=%v), want one naming HTTP 404 and pointing at browse reddit", msg, all)
+	}
+	if last, err := LastVisit(db, VisitSync); err != nil || !last.IsZero() {
+		t.Errorf("a sync where every feed failed recorded a successful sync at %v (%v)", last, err)
+	}
+}
+
+func TestSyncRecordsWhenItLastWorked(t *testing.T) {
+	feedServer(t, http.StatusOK, sampleFeed)
+	r, db := syncRoot(t)
+	results := r.SyncReddit(context.Background(), db, http.DefaultClient, time.Now, nil)
+	if _, all := FailureSummary(results); all {
+		t.Fatalf("a sync over working feeds reported every source failed: %+v", results)
+	}
+	if last, err := LastVisit(db, VisitSync); err != nil || last.IsZero() {
+		t.Errorf("a working sync left no record (%v)", err)
+	}
+}
+
+func TestRedditBrowseURLsOpenEachSubredditsNewest(t *testing.T) {
+	cfg := Config{Topics: []Topic{
+		{Name: "agni", Subreddits: []Subreddit{{Name: "KiCad"}, {Name: "golang"}}},
+		{Name: "jaala", Subreddits: []Subreddit{{Name: "golang"}, {Name: "ProgrammingLanguages"}}},
+	}}
+	got := RedditBrowseURLs(cfg.SubredditsOf("jaala"))
+	want := []string{"https://www.reddit.com/r/golang/new/", "https://www.reddit.com/r/ProgrammingLanguages/new/"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("jaala: %v, want %v", got, want)
+	}
+	if n := len(cfg.SubredditsOf("")); n != 3 {
+		t.Errorf("every topic: %d subreddits, want 3 with golang once", n)
 	}
 }

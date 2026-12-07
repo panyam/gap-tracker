@@ -8,7 +8,7 @@
 //	socialtrack open <n|id>             open a thread in the browser (n = digest rank)
 //	socialtrack show <n|id>             a thread's post and comments, from its feed
 //	socialtrack add <url> [--title t] [--topic t]   a thread found by hand, from any network
-//	socialtrack browse [--topic t]      open a live X search over the curated accounts
+//	socialtrack browse [x|reddit] [--topic t]   open the X search or the subreddits, to read by hand
 //	socialtrack mark <n|id> replied|skipped [--note text]
 //	socialtrack streak                  replies per day and the current streak
 //	socialtrack notify                  a macOS notification summing up the digest
